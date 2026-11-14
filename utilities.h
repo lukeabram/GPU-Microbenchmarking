@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include <ranges>
 #include <span>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,8 @@
 #define ANSI_RED "\x1b[31m"
 #define ANSI_RESET "\x1b[0m"
 
-template <typename T> void printVec(std::span<T> vec) {
+template <std::ranges::range R> void printVec(const R &vec) {
+  using T = std::ranges::range_value_t<R>;
   printf("[");
   bool comma = false;
   for (auto e : vec) {
@@ -32,7 +34,7 @@ template <typename T> void printVec(std::span<T> vec) {
       comma = true;
     }
     if constexpr (std::is_arithmetic_v<T>) {
-      printf("%lld", e);
+      printf("%lld", static_cast<long long>(e));
     } else
       printf("%p", e);
   }
@@ -56,20 +58,34 @@ long long timeKernel(Setup &&setup, Launch &&launch) {
   // Sentinel: if the kernel never writes, we see -1 instead of a silent 0.
   CUDA_CHECK(cudaMemset(timeCycles, 0xFF, sizeof(long long)));
 
-  // setup
-  setup(data);
+  long long testCount = 10;
+  long long avgCycles = 0;
+  for (size_t i = 0; i < testCount; i++) {
 
-  // run/time kernel
-  launch(data, timeCycles, out);
-  CUDA_CHECK(cudaGetLastError());      // launch errors (bad arch, bad config)
-  CUDA_CHECK(cudaDeviceSynchronize()); // runtime errors (illegal address, ...)
+    // setup
+    setup(data);
 
-  CUDA_CHECK(cudaMemcpy(&cyclesOut, timeCycles, sizeof(long long),
-                        cudaMemcpyDeviceToHost));
+    // run/time kernel
+    launch(data, timeCycles, out);
+    CUDA_CHECK(cudaGetLastError()); // launch errors (bad arch, bad config)
+    CUDA_CHECK(
+        cudaDeviceSynchronize()); // runtime errors (illegal address, ...)
 
+    CUDA_CHECK(cudaMemcpy(&cyclesOut, timeCycles, sizeof(long long),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(data));
+    avgCycles += cyclesOut / testCount;
+  }
   // free mem
-  CUDA_CHECK(cudaFree(data));
   CUDA_CHECK(cudaFree(timeCycles));
   CUDA_CHECK(cudaFree(out));
-  return cyclesOut;
+  return avgCycles;
+}
+
+void writeCsv(const char *path, const std::vector<size_t> &sizes,
+              const std::vector<long long> &cycles) {
+  std::ofstream file(path);
+  file << "size_bytes,cycles\n";
+  for (size_t i = 0; i < sizes.size(); i++)
+    file << sizes[i] << "," << cycles[i] << "\n";
 }

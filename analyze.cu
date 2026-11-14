@@ -1,5 +1,7 @@
 #include "utilities.h"
 #include <cuda_runtime.h>
+#include <fstream>
+#include <ostream>
 #include <random>
 #include <utility>
 #include <vector>
@@ -44,35 +46,37 @@ __global__ void pointerChasing(void **pointers, size_t n, size_t iterations,
   *timeCycles = t1 - t0;
 }
 
+// Used for cache line measurement (not currently benchmarked)
 __global__ void pointerChaseRecLastAccess(void **pointers, size_t n,
                                           long long *timeCycles, size_t *out) {
   void **cur = (void **)pointers[0];
+  volatile __shared__ size_t sink;
   for (size_t i = 0; i < n - 1; i++) {
     cur = (void **)*cur;
   }
   long long t0 = clock64();
   cur = (void **)*cur; // load value at last pointer's address
-  *out = (size_t)*cur; // put this value in *out so that it doesn't get
-                       // optimized away
+  sink = (size_t)cur;  // no dereferene, but relies on cur therefore, the
+                       // previous load for cur can't be moved
   long long t1 = clock64();
+  *out = sink; // put this value in *out so that it doesn't get
+               // optimized away
   *timeCycles = t1 - t0;
 }
 
-std::vector<size_t> cacheSizeBenchmark() {
+std::pair<std::vector<size_t>, std::vector<long long>> cacheSizeBenchmark() {
   printf("Cache size:\n");
   std::vector<long long> cycles;
-  std::vector<size_t> sizes;
-  long long prev = INT_MAX / 2;
+  std::vector<size_t> sizeBytes;
   long long cycle;
-  size_t level = 1;
 
   size_t stride = 8;
   size_t numElements = 1; // set per loop iteration below
   const size_t iterations = 1'000'000;
 
-  cudaFuncSetAttribute(pointerChasing,
-                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                       cudaSharedmemCarveoutMaxL1);
+  CUDA_CHECK(cudaFuncSetAttribute(
+      pointerChasing, cudaFuncAttributePreferredSharedMemoryCarveout,
+      cudaSharedmemCarveoutMaxL1));
 
   auto setupPtrs = [&](void *&data) {
     CUDA_CHECK(cudaMalloc((void **)&data, numElements * stride));
@@ -86,65 +90,16 @@ std::vector<size_t> cacheSizeBenchmark() {
                              out);
   };
 
-  for (size_t i = 1; i < (1 << 17); i += 256) {
-    numElements = i;
+  for (numElements = (1 << 20); numElements < (1 << 23); numElements += 16384) {
+    printf("Num elements: %lu\n", numElements);
     cycle = timeKernel(setupPtrs, launch) / iterations;
-    if (cycle > prev * 1.5) {
-      printf(ANSI_GREEN "L%lu Cache is %luKB\n" ANSI_RESET, sizes.size() + 1,
-             i * stride / 1024);
-      sizes.push_back(i * 8);
-      break;
-    }
-    prev = cycle;
+    cycles.push_back(cycle);
+    sizeBytes.push_back(numElements * stride);
   }
 
-  return sizes;
-}
-
-void cacheLineSizeBenchmark(std::vector<size_t> cacheSizes) {
-  long long prev = INT_MAX / 2;
-  long long cycle;
-  size_t level = 1;
-  size_t loopback = 0;
-  size_t stride = 8;
-  size_t numElements = 0;
-
-  cudaFuncSetAttribute(pointerChaseRecLastAccess,
-                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                       cudaSharedmemCarveoutMaxL1);
-
-  auto setupPtrs = [&](void *&data) {
-    CUDA_CHECK(cudaMalloc((void **)&data, numElements * stride));
-    std::vector<void *> ptrArr =
-        sequentialChain((void **)data, numElements, loopback);
-    CUDA_CHECK(cudaMemcpy(data, ptrArr.data(), numElements * stride,
-                          cudaMemcpyHostToDevice));
-  };
-  auto launch = [&](void *data, long long *timeCycles, size_t *out) {
-    pointerChaseRecLastAccess<<<1, 1>>>((void **)data, numElements, timeCycles,
-                                        out);
-  };
-
-  printf("Cache line size:\n");
-  for (auto cacheSize : cacheSizes) {
-    numElements = cacheSize / 16 + 1;
-    // Test cache line sizes from 8-256 bytes
-    printf("L%lu cache, array size: %luB\n", level, cacheSize + 1);
-    for (size_t i = 1; i < (1 << 9); i *= 2) {
-      loopback = i;
-      cycle = timeKernel(setupPtrs, launch);
-      printf("Offset: %lu, cycles: %llu\n", i, cycle);
-      if (cycle < prev - 10) {
-        printf(ANSI_GREEN "Level %lu cache line is %luB\n" ANSI_RESET, level,
-               i);
-        level++;
-      }
-      prev = cycle;
-    }
-  }
+  return {sizeBytes, cycles};
 }
 
 int main(int argc, char **argv) {
-  std::vector<size_t> cacheSizes = cacheSizeBenchmark();
-  cacheLineSizeBenchmark(cacheSizes);
+  auto [cacheSizes, cycles] = cacheSizeBenchmark();
 }
