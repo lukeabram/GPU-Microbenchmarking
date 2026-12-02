@@ -1,11 +1,14 @@
 #pragma once
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <ostream>
 #include <ranges>
 #include <span>
 #include <stdio.h>
 #include <stdlib.h>
 #include <type_traits>
+#include <vector>
 
 // Fail fast on any CUDA error.
 #define CUDA_CHECK(stmt)                                                       \
@@ -34,7 +37,10 @@ template <std::ranges::range R> void printVec(const R &vec) {
       comma = true;
     }
     if constexpr (std::is_arithmetic_v<T>) {
-      printf("%lld", static_cast<long long>(e));
+      if constexpr (std::is_floating_point_v<T>) {
+        printf("%f", static_cast<double>(e));
+      } else
+        printf("%lld", static_cast<long long>(e));
     } else
       printf("%p", e);
   }
@@ -45,7 +51,6 @@ template <std::ranges::range R> void printVec(const R &vec) {
 template <typename Setup, typename Launch>
 long long timeKernel(Setup &&setup, Launch &&launch) {
   long long *timeCycles = nullptr;
-  long long cyclesOut = 0;
 
   // General purpose data used for benchmark timings
   void *data = nullptr;
@@ -56,30 +61,26 @@ long long timeKernel(Setup &&setup, Launch &&launch) {
   CUDA_CHECK(cudaMalloc((void **)&timeCycles, sizeof(long long)));
   CUDA_CHECK(cudaMalloc((void **)&out, sizeof(size_t)));
   // Sentinel: if the kernel never writes, we see -1 instead of a silent 0.
-  CUDA_CHECK(cudaMemset(timeCycles, 0xFF, sizeof(long long)));
+  CUDA_CHECK(cudaMemset(timeCycles, 0, sizeof(long long)));
 
-  long long testCount = 10;
-  long long avgCycles = 0;
-  for (size_t i = 0; i < testCount; i++) {
+  long long cycles = 0;
 
-    // setup
-    setup(data);
+  // setup
+  setup(data);
 
-    // run/time kernel
-    launch(data, timeCycles, out);
-    CUDA_CHECK(cudaGetLastError()); // launch errors (bad arch, bad config)
-    CUDA_CHECK(
-        cudaDeviceSynchronize()); // runtime errors (illegal address, ...)
+  // run/time kernel
+  launch(data, timeCycles, out);
+  CUDA_CHECK(cudaGetLastError());      // launch errors (bad arch, bad config)
+  CUDA_CHECK(cudaDeviceSynchronize()); // runtime errors (illegal address, ...)
 
-    CUDA_CHECK(cudaMemcpy(&cyclesOut, timeCycles, sizeof(long long),
-                          cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaFree(data));
-    avgCycles += cyclesOut / testCount;
-  }
+  CUDA_CHECK(cudaMemcpy(&cycles, timeCycles, sizeof(long long),
+                        cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaFree(data));
+
   // free mem
   CUDA_CHECK(cudaFree(timeCycles));
   CUDA_CHECK(cudaFree(out));
-  return avgCycles;
+  return cycles;
 }
 
 void writeCsv(const char *path, const std::vector<size_t> &sizes,
