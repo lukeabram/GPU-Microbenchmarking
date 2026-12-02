@@ -419,6 +419,121 @@ std::pair<size_t, size_t> reportSMStats() {
   return {sms, threadsPerSM};
 }
 
+// Holds REGS values live in registers for a fixed wall-clock time.
+// - Every loop over REGS is fully unrolled and indexed only by compile-time
+//   constants, so data[] lives in registers (a runtime index such as
+//   data[threadIdx.x] would push the whole array into local memory).
+// - The loads are volatile so the compiler must issue all of them before the
+//   sleep and cannot sink or rematerialize them afterwards.
+// - The sum uses a value read after the sleep (k), so the compiler can't fold
+//   the loaded values into the sum early: all REGS values are live across the
+//   sleep.
+// - The sum is compared against a runtime value, so the compiler cannot prove
+//   the values are unused and drop them.
+template <size_t REGS>
+__global__ void regPressure(void *input, long long *timeCycles, size_t *out) {
+  volatile float *in = (volatile float *)input;
+  float data[REGS];
+#pragma unroll
+  for (size_t i = 0; i < REGS; i++)
+    data[i] = in[0];
+
+  // Same idea as simpleKernel: occupy the SM for a fixed time without using
+  // execution units. Runtime only grows once the blocks no longer fit at once.
+  for (int i = 0; i < SIMPLE_SLEEP_ITERS; i++)
+    __nanosleep(SIMPLE_SLEEP_NS);
+
+  // k is only known after the sleep (clock read), so no data[i] can be folded
+  // into sum early: all REGS values must stay live in registers across the
+  // sleep. Without fast-math the compiler can't factor k out of the sum.
+  float k = (float)(clock64() & 1);
+
+  float sum = 0.0f;
+#pragma unroll
+  for (size_t i = 0; i < REGS; i++)
+    sum += data[i] * ((float)(i + 1) + k);
+
+  // input[1] holds a value sum never equals, so this store never happens, but
+  // the compiler can't know that.
+  if (sum == in[1])
+    *out = (size_t)sum;
+}
+
+// Times one instantiation of regPressure. REGS must be a compile-time constant,
+// so this is its own template instead of a runtime loop variable.
+template <size_t REGS>
+std::pair<int, float> timeRegPressure(size_t numBlocks, size_t numThreads) {
+  float startingData[2] = {3.0f, -1.0f};
+  float ms = 0.0f;
+
+  // The compiler decides the actual register count, not REGS, so ask for it.
+  cudaFuncAttributes attr;
+  CUDA_CHECK(cudaFuncGetAttributes(&attr, regPressure<REGS>));
+
+  auto setup = [&](void *&data) {
+    CUDA_CHECK(cudaMalloc(&data, sizeof(startingData)));
+    CUDA_CHECK(cudaMemcpy(data, startingData, sizeof(startingData),
+                          cudaMemcpyHostToDevice));
+  };
+
+  auto launch = [&](void *data, long long *timeCycles, size_t *out) {
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventRecord(start));
+    regPressure<REGS><<<numBlocks, numThreads>>>(data, timeCycles, out);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+  };
+
+  timeKernel(setup, launch); // warm-up (module load, clocks ramping)
+  timeKernel(setup, launch);
+  return {attr.numRegs, ms};
+}
+
+// Expands to timeRegPressure<8>, <16>, ..., <8 * sizeof...(Is)> at compile
+// time. This is how a "loop" over template arguments is written.
+template <size_t... Is>
+std::vector<std::pair<int, float>>
+sweepRegPressure(size_t numBlocks, size_t numThreads,
+                 std::index_sequence<Is...>) {
+  return {timeRegPressure<(Is + 1) * 8>(numBlocks, numThreads)...};
+}
+
+// Launches exactly enough threads to fill every SM at full occupancy
+// (sms * threadsPerSM). While every thread fits in the register file this is a
+// single wave; once regs/thread * threadsPerSM exceeds the register file,
+// fewer blocks fit per SM, a second wave is needed and the time steps up.
+// Returns the most registers per thread that still allowed full occupancy.
+size_t registerPressure(size_t sms, size_t threadsPerSM) {
+  // pass max threads/SM as threadsPerSM and # of SMs as sms
+  // A block is capped at 1024 threads and 64K registers, so one block of
+  // threadsPerSM threads can't launch. Use 256-thread blocks instead:
+  // 256 * 255 regs < 64K, so no block is ever rejected outright, and register
+  // pressure shows up as fewer resident blocks per SM (a second wave).
+  const size_t numThreads = 256;
+  const size_t numBlocks = sms * (threadsPerSM / numThreads);
+
+  // REGS = 8, 16, ..., 248 (the hardware max is 255 per thread)
+  auto results =
+      sweepRegPressure(numBlocks, numThreads, std::make_index_sequence<31>{});
+
+  float base = results[0].second;
+  size_t maxRegs = 0;
+  // printf("regs/thread  time(ms)\n");
+  for (auto [regs, ms] : results) {
+    //    printf("%11d  %8.3f%s\n", regs, ms, ms > 1.5f * base ? "  (>1 wave)" :
+    //    "");
+    if (ms <= 1.5f * base)
+      maxRegs = std::max(maxRegs, (size_t)regs);
+  }
+  return maxRegs;
+}
+
 int main(int argc, char **argv) {
   auto [sms, threadsPerSM] = reportSMStats();
   printf(sms == 0 ? "Error finding #SMs\n" : "SMs: %zu\n", sms);
@@ -440,4 +555,7 @@ int main(int argc, char **argv) {
 
   auto [cacheSizes, cycles] = cacheSizeBenchmark();
   reportCacheSizes(cycles, cacheSizes);
+
+  size_t regs = registerPressure(sms, threadsPerSM);
+  printf("Max regs/thread at full occupancy: %zu\n", regs);
 }
